@@ -1,6 +1,7 @@
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { homedir } from 'node:os';
+import { setTimeout as sleep } from 'node:timers/promises';
 import path from 'node:path';
 import { aiProviders, readingMarkdown } from '../src/core/aiProviders.js';
 import { toMarkdown } from '../src/core/recordMarkdown.js';
@@ -70,10 +71,50 @@ async function updateSettings(file, provider, changes) {
   }, { retries: 8, minTimeout: 15, maxTimeout: 80 });
 }
 
+async function gemmaRetryDelay(response, fallbackMs) {
+  const header = response.headers.get('Retry-After');
+  let delay = fallbackMs;
+  if (/^\d+$/.test(header) && Number(header) > 0) {
+    delay = Number(header) * 1000;
+  } else if (/^[A-Za-z]{3},/.test(header)) {
+    const remaining = Date.parse(header) - Date.now();
+    if (remaining > 0) delay = remaining;
+  }
+
+  // Google 也會在 google.rpc.RetryInfo 指定等待秒數。非 JSON 的閘道錯誤沿用預設間隔。
+  const issue = await response.json().catch(error => {
+    if (!(error instanceof SyntaxError)) throw error;
+  });
+  const details = issue?.error?.details;
+  if (Array.isArray(details)) {
+    for (const detail of details) {
+      const seconds = /^(\d+(?:\.\d+)?)s$/.exec(detail?.retryDelay)?.[1];
+      if (seconds) delay = Math.max(delay, Math.ceil(Number(seconds) * 1000));
+    }
+  }
+  return delay;
+}
+
+async function requestGemini(request, model, options) {
+  const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent';
+  let response = await request(url, options);
+  if (!model.startsWith('gemma-')) return response;
+
+  // 只重送已明確失敗的請求。連線中斷或逾時時，遠端可能已完成解卦。
+  for (const fallbackMs of [1000, 2000]) {
+    if (response.status !== 429 && response.status < 500) break;
+    const delay = await gemmaRetryDelay(response, fallbackMs);
+    if (delay > 30_000) break;
+    await sleep(delay, undefined, { signal: options.signal });
+    response = await request(url, options);
+  }
+  return response;
+}
+
 async function generateGemini(request, { apiKey, model }, context) {
-  const generateUrl = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent';
+  const signal = AbortSignal.timeout(60_000);
   try {
-    const response = await request(generateUrl, {
+    const response = await requestGemini(request, model, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
       body: JSON.stringify({
@@ -81,7 +122,7 @@ async function generateGemini(request, { apiKey, model }, context) {
         contents: [{ role: 'user', parts: [{ text: context }] }],
       }),
       redirect: 'error',
-      signal: AbortSignal.timeout(60000),
+      signal,
     });
     if (!response.ok) {
       if (response.status === 400) {
@@ -105,7 +146,7 @@ async function generateGemini(request, { apiKey, model }, context) {
     return reading;
   } catch (error) {
     if (error instanceof ApiError) throw error;
-    if (error.name === 'TimeoutError') throw new ApiError(504, 'Gemini 回應逾時，請稍後再試。');
+    if (signal.aborted || error.name === 'TimeoutError') throw new ApiError(504, 'Gemini 回應逾時，請稍後再試。');
     throw new ApiError(502, '無法取得 Gemini 回應，請稍後再試。');
   }
 }

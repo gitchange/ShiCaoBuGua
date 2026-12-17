@@ -1,9 +1,12 @@
 import { createServer, request as httpRequest } from 'node:http';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { setTimeout as sleep } from 'node:timers/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { aiPlugin } from '../server/aiPlugin.js';
+
+vi.mock('node:timers/promises', async importOriginal => ({ ...await importOriginal(), setTimeout: vi.fn() }));
 
 let directory, server, base, google;
 const record = { question: '合作應如何起步？', lines: [7, 9, 7, 7, 7, 7] };
@@ -27,6 +30,7 @@ function api(endpoint, method = 'GET', body, headers = {}) {
 }
 
 beforeEach(async () => {
+  sleep.mockReset();
   directory = await mkdtemp(path.join(tmpdir(), 'shicao-test-'));
   google = vi.fn();
   await start();
@@ -123,6 +127,97 @@ it('在同源設定頁讀回完整金鑰，修改後可重讀，移除後欄位�
 const recordFile = () => path.join(directory, id + '.json');
 const stored = async () => JSON.parse(await readFile(recordFile(), 'utf8'));
 const answer = text => Response.json({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text }] } }] });
+
+it('Gemma 遇到 503、429 後以相同內容和總時限重試，第三次成功才寫入卦解', async () => {
+  const model = 'gemma-4-26b-a4b-it';
+  await api('settings', 'PUT', { apiKey: 'test-key', model });
+  await writeFile(recordFile(), JSON.stringify({ ...record, id, markdown: '原始卦辭\n\n' }));
+  google.mockResolvedValueOnce(new Response('busy', { status: 503 }))
+    .mockResolvedValueOnce(new Response('', { status: 429 }))
+    .mockResolvedValueOnce(answer('成功的卦解。'));
+  const res = await api('reading', 'POST', { recordId: id });
+  expect(res.status).toBe(200);
+  const { revision } = await res.json();
+  expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([1000, 2000]);
+  expect(google).toHaveBeenCalledTimes(3);
+  const [url, options] = google.mock.calls[0];
+  expect(url).toContain(model + ':generateContent');
+  for (const [target, request] of google.mock.calls.slice(1)) {
+    expect(target).toBe(url);
+    expect(request.body).toBe(options.body);
+    expect(request.signal).toBe(options.signal);
+  }
+  for (const [, , wait] of sleep.mock.calls) expect(wait.signal).toBe(options.signal);
+  const saved = await stored();
+  expect(saved.readings.gemini).toMatchObject({ text: '成功的卦解。', model, revision });
+  expect(saved.markdown).toBe('原始卦辭\n\n## Gemini 卦解\n\n成功的卦解。\n\n');
+});
+
+it('Gemma 重試用盡後保留原卦解與匯出檔，不洩漏上游內容', async () => {
+  await api('settings', 'PUT', { apiKey: 'test-key', model: 'gemma-4-31b-it' });
+  await writeFile(recordFile(), JSON.stringify({ ...record, id, markdown: '原始卦辭\n\n' }));
+  google.mockResolvedValueOnce(answer('原卦解。'));
+  const { revision } = await (await api('reading', 'POST', { recordId: id })).json();
+  const before = await stored();
+  google.mockClear().mockImplementation(() => new Response('secret detail', { status: 503 }));
+  const res = await api('reading', 'POST', { recordId: id, previousRevision: revision });
+  expect(res.status).toBe(502);
+  expect(await res.text()).not.toMatch(/secret detail|test-key/);
+  expect(google).toHaveBeenCalledTimes(3);
+  expect(sleep).toHaveBeenCalledTimes(2);
+  expect(await stored()).toEqual(before);
+  expect(await readFile(path.join(directory, id + '.md'), 'utf8')).toBe(before.markdown);
+});
+
+it.each([
+  ['30', '4s', 30_000],
+  ['3', '4.5s', 4500],
+])('Gemma 遵守 Retry-After %s 和 RetryInfo %s，成功後立即停止', async (header, retryDelay, expectedMs) => {
+  await api('settings', 'PUT', { apiKey: 'test-key', model: 'gemma-4-31b-it' });
+  const details = [{ '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay }];
+  google.mockResolvedValueOnce(Response.json({ error: { details } }, { status: 429, headers: { 'Retry-After': header } }))
+    .mockResolvedValueOnce(answer('卦意。'));
+  expect((await api('reading', 'POST', record)).status).toBe(200);
+  expect(google).toHaveBeenCalledTimes(2);
+  expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([expectedMs]);
+});
+
+it('Gemma 在等待重試時達到總時限就結束，不再送出', async () => {
+  await api('settings', 'PUT', { apiKey: 'test-key', model: 'gemma-4-31b-it' });
+  const controller = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(controller.signal);
+  try {
+    google.mockResolvedValueOnce(new Response('', { status: 503 }));
+    sleep.mockImplementationOnce(() => {
+      controller.abort();
+      throw new DOMException('等待取消', 'AbortError');
+    });
+    expect((await api('reading', 'POST', record)).status).toBe(504);
+    expect(timeout).toHaveBeenCalledWith(60_000);
+    expect(google).toHaveBeenCalledTimes(1);
+  } finally {
+    timeout.mockRestore();
+  }
+});
+
+it('Gemma 遇到超過 30 秒的等待、金鑰錯誤、逾時、斷線或不完整回應不重送', async () => {
+  await api('settings', 'PUT', { apiKey: 'test-key', model: 'gemma-4-31b-it' });
+  google.mockResolvedValueOnce(new Response('secret detail', { status: 429, headers: { 'Retry-After': '31' } }))
+    .mockResolvedValueOnce(Response.json({ error: { details: [{ retryDelay: '60s' }] } }, { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ error: { details: [{ reason: 'API_KEY_INVALID' }] } }, { status: 400 }))
+    .mockResolvedValueOnce(new Response('secret detail', { status: 403 }))
+    .mockRejectedValueOnce(new DOMException('secret detail', 'TimeoutError'))
+    .mockRejectedValueOnce(new TypeError('secret detail'))
+    .mockResolvedValueOnce(Response.json({ candidates: [{ finishReason: 'MAX_TOKENS' }] }));
+  const statuses = [429, 502, 422, 422, 504, 502, 502];
+  for (const status of statuses) {
+    const res = await api('reading', 'POST', record);
+    expect(res.status).toBe(status);
+    expect(await res.text()).not.toMatch(/secret detail|test-key/);
+  }
+  expect(google).toHaveBeenCalledTimes(statuses.length);
+  expect(sleep).not.toHaveBeenCalled();
+});
 
 it('舊金鑰套用預設模型；選取模型與更換或移除金鑰可分開儲存', async () => {
   const view = async () => (await api('settings/key', 'POST', undefined, { Origin: base })).json();
