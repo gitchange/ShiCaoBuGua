@@ -4,7 +4,10 @@ services:
       resources:
         limits:
           memory: 256M
-    build: .
+    build:
+      context: .
+      args:
+        - SHICAO_GIT_REVISION
     # Docker 會轉送本機連線，金鑰 API 的信任範圍由下方 loopback 綁定保障。
     environment:
       SHICAO_LOOPBACK_PUBLISHED: "1"

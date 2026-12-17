@@ -39,11 +39,19 @@
 
 ### 使用 Docker Compose
 
-啟動 Docker 後，在專案根目錄執行：
+啟動 Docker 後，在 Git 工作目錄用 Node.js 執行專案的 Compose 指令。它會將目前提交的完整 SHA 寫入映像標籤 `org.opencontainers.image.revision`。工作目錄有未提交的變更時，標籤會加上 `-dirty`。
 
 ```bash
-docker compose up -d --build --wait
+node scripts/docker-compose.mjs up -d --build --wait
 ```
+
+在 PowerShell 或 Bash 都可以直接查詢執行中容器的版本：
+
+```sh
+docker inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' $(docker compose ps -q web)
+```
+
+直接用 Docker CLI 從乾淨的 Git 工作目錄建置時，可執行 `docker build --build-arg "SHICAO_GIT_REVISION=$(git rev-parse HEAD)" -t shicaobugua-web .`。
 
 開啟 [蓍草卜卦](http://127.0.0.1:5173/)。容器會以 Vite 預覽模式提供建置後的網頁與卜卦紀錄 API，預設僅供本機連線。若 5173 已被占用，可設定環境變數 `SHICAO_PORT` 後重新啟動，並使用對應連接埠開啟網頁。
 

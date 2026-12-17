@@ -28,3 +28,6 @@ EXPOSE 5173
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
   CMD node -e "fetch('http://127.0.0.1:5173/', {method:'HEAD'}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 CMD ["node", "node_modules/vite/bin/vite.js", "preview", "--host", "0.0.0.0", "--port", "5173", "--strictPort", "--configLoader", "runner"]
+
+ARG SHICAO_GIT_REVISION
+LABEL org.opencontainers.image.revision="${SHICAO_GIT_REVISION:?use node scripts/docker-compose.mjs for a Git-labelled build}"
